@@ -506,6 +506,18 @@ export const getActions = async (path = ''): Promise<PloneActionsMap> => {
   }
 };
 
+/**
+ * Indica se o usuário logado tem permissão de trabalho na pasta:
+ * pode editá-la (Modify portal content) ou adicionar conteúdo nela.
+ * Respeita papéis globais e locais (compartilhamento) do Plone.
+ */
+export const canWorkInFolder = async (path: string): Promise<boolean> => {
+  const actions = await getActions(path);
+  if (actions.object?.some((a) => a.id === 'edit')) return true;
+  const addable = await getAddableTypes(path);
+  return addable.length > 0;
+};
+
 const pendingRevalidation = new Set<string>();
 let revalidationTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -729,6 +741,53 @@ export const transitionWorkflow = async (
   );
   notifyContentChanged(path);
   return info;
+};
+
+export const findPublishTransition = (transitions?: PloneWorkflowTransition[]) =>
+  transitions?.find((t) => {
+    const id = getTransitionId(t);
+    const title = (t.title || '').toLowerCase();
+    return (
+      id === 'publish' ||
+      id === 'publish_internally' ||
+      title === 'publicar' ||
+      title.includes('publish')
+    );
+  });
+
+export const findRetractTransition = (transitions?: PloneWorkflowTransition[]) =>
+  transitions?.find((t) => {
+    const id = getTransitionId(t);
+    const title = (t.title || '').toLowerCase();
+    return (
+      id === 'retract' ||
+      id === 'reject' ||
+      id === 'hide' ||
+      title.includes('retirar') ||
+      title.includes('rejeitar') ||
+      title.includes('tornar privado') ||
+      title.includes('retract')
+    );
+  });
+
+/** Publica o item. Retorna false se não há transição de publicação disponível. */
+export const publishContent = async (item: PloneContentItem): Promise<boolean> => {
+  const path = toPlonePath(item['@id']);
+  const wf = await getWorkflow(path);
+  const transitionId = getTransitionId(findPublishTransition(wf.transitions));
+  if (!transitionId) return false;
+  await transitionWorkflow(path, transitionId);
+  return true;
+};
+
+/** Retira o item da publicação. Retorna false se não há transição disponível. */
+export const retractContent = async (item: PloneContentItem): Promise<boolean> => {
+  const path = toPlonePath(item['@id']);
+  const wf = await getWorkflow(path);
+  const transitionId = getTransitionId(findRetractTransition(wf.transitions));
+  if (!transitionId) return false;
+  await transitionWorkflow(path, transitionId);
+  return true;
 };
 
 export const getSharing = async (path: string): Promise<PloneSharingResponse> => {
