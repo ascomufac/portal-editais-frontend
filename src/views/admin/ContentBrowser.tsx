@@ -76,16 +76,20 @@ import {
   resolveContentType,
   toPlonePath,
   transitionWorkflow,
+  findPublishTransition,
+  findRetractTransition,
+  publishContent,
+  retractContent,
   type BreadcrumbItem,
   type PloneContentItem,
   type PloneTypeInfo,
   type PloneWorkflowInfo,
-  type PloneWorkflowTransition,
 } from '@/services/ploneContentService';
 import {
   ArrowDownToLine,
   ArrowUpToLine,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
@@ -131,33 +135,6 @@ const isUnpublished = (item: PloneContentItem) => {
 };
 
 const isPublished = (item: PloneContentItem) => getReviewState(item) === 'published';
-
-const findPublishTransition = (transitions?: PloneWorkflowTransition[]) =>
-  transitions?.find((t) => {
-    const id = getTransitionId(t);
-    const title = (t.title || '').toLowerCase();
-    return (
-      id === 'publish' ||
-      id === 'publish_internally' ||
-      title === 'publicar' ||
-      title.includes('publish')
-    );
-  });
-
-const findRetractTransition = (transitions?: PloneWorkflowTransition[]) =>
-  transitions?.find((t) => {
-    const id = getTransitionId(t);
-    const title = (t.title || '').toLowerCase();
-    return (
-      id === 'retract' ||
-      id === 'reject' ||
-      id === 'hide' ||
-      title.includes('retirar') ||
-      title.includes('rejeitar') ||
-      title.includes('tornar privado') ||
-      title.includes('retract')
-    );
-  });
 
 const ContentBrowser: React.FC = () => {
   const params = useParams();
@@ -584,33 +561,39 @@ const ContentBrowser: React.FC = () => {
     }
   };
 
-  const handleTransition = async (transitionId: string) => {
+  const handleTransition = async (transitionId: string, successMessage?: string) => {
     try {
       await transitionWorkflow(path, transitionId);
-      toast.success('Estado atualizado.');
+      toast.success(successMessage || 'Estado atualizado.');
       await load();
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Falha no workflow.');
     }
   };
 
-  const publishItem = async (item: PloneContentItem): Promise<boolean> => {
-    const wf = await getWorkflow(toPlonePath(item['@id']));
-    const publish = findPublishTransition(wf.transitions);
-    const transitionId = getTransitionId(publish);
-    if (!transitionId) return false;
-    await transitionWorkflow(toPlonePath(item['@id']), transitionId);
-    return true;
+  /** Estado e ações de publicação da pasta aberta (o próprio edital). */
+  const [folderTransitioning, setFolderTransitioning] = useState(false);
+  const [retractFolderOpen, setRetractFolderOpen] = useState(false);
+  const isSiteRoot = !parent || parent['@type'] === 'Plone Site';
+  const folderState = isSiteRoot
+    ? ''
+    : workflow?.state?.id || (parent ? getReviewState(parent) : '');
+  const folderPublishId = getTransitionId(findPublishTransition(workflow?.transitions));
+  const folderRetractId = getTransitionId(findRetractTransition(workflow?.transitions));
+
+  const runFolderTransition = async (transitionId: string, message: string) => {
+    if (!transitionId || folderTransitioning) return;
+    setFolderTransitioning(true);
+    try {
+      await handleTransition(transitionId, message);
+      invalidateAdminFolderTreeCache();
+    } finally {
+      setFolderTransitioning(false);
+    }
   };
 
-  const retractItem = async (item: PloneContentItem): Promise<boolean> => {
-    const wf = await getWorkflow(toPlonePath(item['@id']));
-    const retract = findRetractTransition(wf.transitions);
-    const transitionId = getTransitionId(retract);
-    if (!transitionId) return false;
-    await transitionWorkflow(toPlonePath(item['@id']), transitionId);
-    return true;
-  };
+  const publishItem = publishContent;
+  const retractItem = retractContent;
 
   const handleBulkPublish = async () => {
     const targets = selectedItems.filter(isUnpublished);
@@ -1186,6 +1169,7 @@ const ContentBrowser: React.FC = () => {
             })}
           </nav>
 
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -1220,6 +1204,63 @@ const ContentBrowser: React.FC = () => {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+
+          {folderState && (
+            <div className="flex shrink-0 items-center gap-2">
+              <span
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium',
+                  folderState === 'published'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : folderState === 'private'
+                      ? 'bg-slate-100 text-slate-600'
+                      : 'bg-amber-50 text-amber-700'
+                )}
+                title="Estado de publicação desta pasta"
+              >
+                {folderState === 'published' ? (
+                  <Eye className="h-3.5 w-3.5" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}
+                {REVIEW_STATE_LABELS[folderState] || workflow?.state?.title || folderState}
+              </span>
+              {folderState !== 'published' && folderPublishId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={folderTransitioning}
+                  className="h-7 rounded-full bg-emerald-600 px-3 text-xs text-white hover:bg-emerald-700"
+                  onClick={() => void runFolderTransition(folderPublishId, 'Edital publicado.')}
+                >
+                  {folderTransitioning ? (
+                    <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="mr-1 h-3.5 w-3.5" />
+                  )}
+                  Publicar
+                </Button>
+              )}
+              {folderState === 'published' && folderRetractId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={folderTransitioning}
+                  className="h-7 rounded-full px-3 text-xs text-slate-600"
+                  onClick={() => setRetractFolderOpen(true)}
+                >
+                  {folderTransitioning ? (
+                    <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <EyeOff className="mr-1 h-3.5 w-3.5" />
+                  )}
+                  Retirar publicação
+                </Button>
+              )}
+            </div>
+          )}
+          </div>
         </div>
 
         <div
@@ -1657,6 +1698,28 @@ const ContentBrowser: React.FC = () => {
         path={historyPath}
         title={historyTitle}
       />
+
+      <AlertDialog open={retractFolderOpen} onOpenChange={setRetractFolderOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Retirar publicação?</AlertDialogTitle>
+            <AlertDialogDescription>
+              “{parent ? getContentDisplayName(parent) : ''}” deixará de aparecer no portal
+              público até ser publicado novamente.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() =>
+                void runFolderTransition(folderRetractId, 'Publicação retirada.')
+              }
+            >
+              Retirar publicação
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog
         open={Boolean(deleteTarget)}

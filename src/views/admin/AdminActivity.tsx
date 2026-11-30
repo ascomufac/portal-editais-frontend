@@ -17,6 +17,9 @@ import { cn } from '@/lib/utils';
 import {
   ApiError,
   REVIEW_STATE_LABELS,
+  canWorkInFolder,
+  publishContent,
+  retractContent,
   getContentTypeLabel,
   getContentDisplayName,
   formatContentLocation,
@@ -30,6 +33,7 @@ import {
   type PloneContentItem,
 } from '@/services/ploneContentService';
 import {
+  CheckCircle2,
   ChevronDown,
   Folder,
   History,
@@ -43,9 +47,12 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 
 const ACTIVITY_VIEW_KEY = 'ufac-admin-activity-view';
 const PAGE_SIZE = 60;
+/** Máx. de páginas buscadas por carga quando o filtro de permissão esvazia a página. */
+const MAX_PAGES_PER_LOAD = 5;
 
 export type AdminActivityPreset = 'all' | 'toPublish' | 'mine';
 
@@ -137,6 +144,8 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
 
   const [items, setItems] = useState<PloneContentItem[]>([]);
   const [itemsTotal, setItemsTotal] = useState(0);
+  /** Quantos itens já foram lidos do catálogo (antes do filtro de permissão). */
+  const [fetchedCount, setFetchedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -156,6 +165,32 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const fetchLock = useRef(false);
+  /** Cache: pasta pai → usuário tem permissão nela. */
+  const folderPermCache = useRef(new Map<string, Promise<boolean>>());
+
+  useEffect(() => {
+    folderPermCache.current.clear();
+  }, [myUsername]);
+
+  const canWorkInParent = useCallback((item: PloneContentItem) => {
+    const parent = parentPlonePath(toPlonePath(item['@id']));
+    const cache = folderPermCache.current;
+    let check = cache.get(parent);
+    if (!check) {
+      check = canWorkInFolder(parent).catch(() => false);
+      cache.set(parent, check);
+    }
+    return check;
+  }, []);
+
+  /** Para publicar: só itens cuja pasta acima o usuário tem permissão. */
+  const filterByParentPermission = useCallback(
+    async (list: PloneContentItem[]) => {
+      const allowed = await Promise.all(list.map(canWorkInParent));
+      return list.filter((_, i) => allowed[i]);
+    },
+    [canWorkInParent]
+  );
 
   const lockCreator = preset === 'mine';
   const lockVisibility = preset === 'toPublish';
@@ -164,7 +199,8 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
     if (preset === 'toPublish') {
       return {
         title: 'Para publicar',
-        subtitle: 'Itens privados ou pendentes que ainda não estão públicos.',
+        subtitle:
+          'Itens privados ou pendentes, nas pastas em que você tem permissão.',
         Icon: LockedFolderIcon,
       };
     }
@@ -232,14 +268,29 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
               ? undefined
               : stateFilter;
 
-        const { items: list, items_total } = await listRecentActivity({
-          b_size: PAGE_SIZE,
-          b_start: bStart,
-          Creator: creator,
-          portal_type: typeFilter === 'all' ? undefined : typeFilter,
-          review_state,
-        });
-        setItemsTotal(items_total);
+        let offset = bStart;
+        let total = 0;
+        let list: PloneContentItem[] = [];
+        // Quando o filtro de permissão esvazia a página, segue para a próxima.
+        for (let page = 0; page < MAX_PAGES_PER_LOAD; page++) {
+          const res = await listRecentActivity({
+            b_size: PAGE_SIZE,
+            b_start: offset,
+            Creator: creator,
+            portal_type: typeFilter === 'all' ? undefined : typeFilter,
+            review_state,
+          });
+          total = res.items_total;
+          offset += res.items.length;
+          const visible =
+            preset === 'toPublish'
+              ? await filterByParentPermission(res.items)
+              : res.items;
+          list = list.concat(visible);
+          if (list.length > 0 || res.items.length === 0 || offset >= total) break;
+        }
+        setItemsTotal(total);
+        setFetchedCount(offset);
         setItems((prev) => {
           if (!append) return list;
           const seen = new Set(prev.map((i) => i['@id']));
@@ -270,12 +321,14 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
       mergeCreators,
       preset,
       myUsername,
+      filterByParentPermission,
     ]
   );
 
   const reload = useCallback(() => {
     setItems([]);
     setItemsTotal(0);
+    setFetchedCount(0);
     void loadPage(0, false);
   }, [loadPage]);
 
@@ -283,12 +336,14 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
     reload();
   }, [reload]);
 
-  const hasMore = items.length < itemsTotal;
+  const hasMore = fetchedCount < itemsTotal;
+  /** No filtro por permissão o total do catálogo não reflete o que é exibido. */
+  const filteredByPermission = preset === 'toPublish';
 
   const loadMore = useCallback(() => {
     if (!hasMore || loading || loadingMore || fetchLock.current) return;
-    void loadPage(items.length, true);
-  }, [hasMore, loading, loadingMore, loadPage, items.length]);
+    void loadPage(fetchedCount, true);
+  }, [hasMore, loading, loadingMore, loadPage, fetchedCount]);
 
   useEffect(() => {
     const node = sentinelRef.current;
@@ -313,7 +368,7 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [loadMore, loading, items.length, viewMode]);
+  }, [loadMore, loading, items.length, fetchedCount, viewMode]);
 
   const openItem = (item: PloneContentItem) => {
     const path = toPlonePath(item['@id']);
@@ -327,6 +382,82 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
         state: { focusPath: path },
       });
     }, 0);
+  };
+
+  const [publishingIds, setPublishingIds] = useState<Set<string>>(() => new Set());
+
+  const setPublishing = (id: string, on: boolean) =>
+    setPublishingIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+
+  const undoPublish = async (item: PloneContentItem) => {
+    try {
+      const done = await retractContent(item);
+      if (!done) {
+        toast.error('Não foi possível desfazer: transição indisponível.');
+        return;
+      }
+      toast.success('Publicação desfeita.');
+      reload();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Falha ao desfazer.');
+    }
+  };
+
+  const handlePublish = async (item: PloneContentItem) => {
+    const id = item['@id'];
+    if (publishingIds.has(id)) return;
+    setPublishing(id, true);
+    try {
+      const done = await publishContent(item);
+      if (!done) {
+        toast.error('Você não tem uma transição de publicação disponível para este item.');
+        return;
+      }
+      setItems((prev) => prev.filter((i) => i['@id'] !== id));
+      toast.success(`“${getContentDisplayName(item)}” publicado.`, {
+        action: { label: 'Desfazer', onClick: () => void undoPublish(item) },
+      });
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Falha ao publicar.');
+    } finally {
+      setPublishing(id, false);
+    }
+  };
+
+  const publishButton = (item: PloneContentItem, compact = false) => {
+    if (!filteredByPermission) return null;
+    const busy = publishingIds.has(item['@id']);
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={busy}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handlePublish(item);
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+        title="Publicar"
+        aria-label={`Publicar ${getContentDisplayName(item)}`}
+        className={cn(
+          'shrink-0 rounded-full border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800',
+          compact ? 'h-8 w-8 p-0' : 'h-8 px-3'
+        )}
+      >
+        {busy ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <CheckCircle2 className="h-4 w-4" />
+        )}
+        {!compact && <span className="ml-1.5">Publicar</span>}
+      </Button>
+    );
   };
 
   const applyCreator = (value: string) => {
@@ -386,7 +517,9 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
         </Button>
       )}
       {!hasMore && items.length > 0 && (
-        <p className="text-xs text-slate-400">Fim da lista · {totalLabel} itens</p>
+        <p className="text-xs text-slate-400">
+          Fim da lista · {filteredByPermission ? shownLabel : totalLabel} itens
+        </p>
       )}
     </div>
   );
@@ -557,7 +690,7 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
           <span className="text-xs text-slate-500">
             {loading && items.length === 0
               ? '…'
-              : itemsTotal > 0
+              : itemsTotal > 0 && !filteredByPermission
                 ? `${shownLabel} de ${totalLabel}`
                 : `${shownLabel} item${items.length === 1 ? '' : 's'}`}
           </span>
@@ -581,7 +714,24 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
         <div className="rounded-3xl border border-dashed border-slate-200 px-6 py-16 text-center text-sm text-slate-500">
           {hasActiveFilters
             ? 'Nenhum resultado com esses filtros. Tente outro usuário ou limpe os filtros.'
-            : 'Nenhuma interação recente encontrada.'}
+            : filteredByPermission
+              ? 'Nenhum item para publicar nas pastas em que você tem permissão.'
+              : 'Nenhuma interação recente encontrada.'}
+          {hasMore && (
+            <div className="mt-4">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="rounded-full"
+                onClick={loadMore}
+                disabled={loadingMore}
+              >
+                {loadingMore && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
+                Buscar mais antigos
+              </Button>
+            </div>
+          )}
         </div>
       ) : viewMode === 'grid' ? (
         <>
@@ -623,6 +773,7 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
                       </p>
                     </div>
                   </div>
+                  {publishButton(item, true)}
                 </AdminRecentItemActions>
               );
             })}
@@ -670,6 +821,7 @@ const AdminActivity: React.FC<Props> = ({ preset = 'all' }) => {
                       </div>
                     </button>
                     <AdminLocationPill item={item} />
+                    {publishButton(item)}
                   </AdminRecentItemActions>
                 </li>
               );
