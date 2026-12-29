@@ -1,6 +1,7 @@
 import {
   absoluteUrl,
   pageTitle,
+  INSTITUTION_NAME,
   SITE_NAME,
   truncateDescription,
   type JsonLd,
@@ -43,7 +44,7 @@ export function buildMetadata({
     openGraph: {
       type: ogType,
       locale: 'pt_BR',
-      siteName: SITE_NAME,
+      siteName: INSTITUTION_NAME,
       title: fullTitle,
       description: desc,
       url,

@@ -1,5 +1,6 @@
 import { getPublicSiteUrl } from '@/services/ploneConfig';
 
+export const INSTITUTION_NAME = 'UFAC';
 export const SITE_NAME = 'Portal de Editais UFAC';
 export const SITE_NAME_SHORT = 'UFAC Editais';
 
@@ -43,7 +44,8 @@ export const organizationJsonLd = () => ({
 export const websiteJsonLd = () => ({
   '@context': 'https://schema.org',
   '@type': 'WebSite',
-  name: SITE_NAME,
+  name: INSTITUTION_NAME,
+  alternateName: 'Universidade Federal do Acre',
   url: absoluteUrl('/'),
   publisher: {
     '@type': 'GovernmentOrganization',
